@@ -2,6 +2,8 @@ name: Build APK
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -51,3 +53,10 @@ jobs:
         with:
           name: GenosSongbook-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Feltöltés a Releases-be
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk GenosSongbook.apk
+          gh release create "v${{ github.run_number }}" GenosSongbook.apk --title "Genos Songbook ${{ github.run_number }}" --notes "Automatikus build" --latest

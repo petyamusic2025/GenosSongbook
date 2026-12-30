@@ -212,6 +212,7 @@
             <div class="song-info-bar" id="songInfoBar"></div>
             <div class="song-tools" id="songTools">
                 <button class="btn-top" style="border-color:#f1c40f;color:#f1c40f;" onclick="openLyricsEditor()">✏️ Szöveg szerkesztése</button>
+                <button class="btn-top" style="border-color:#e74c3c;color:#e74c3c;" onclick="ChordEdit.open()">🎸 Akkordok</button>
                 <button class="btn-top" style="border-color:#3498db;color:#3498db;" onclick="toggleQuickPanel(true)">🔵 Gyors MIDI mentés</button>
             </div>
             <div class="audio-bar" id="audioBar">
@@ -815,6 +816,8 @@
             var data = Array.prototype.slice.call(raw); var status = data[0];
             var noise = (status === 0xFE || status === 0xF8);
             if (!noise) logMidi("←", data);
+            // Akkordszerkesztő: amíg nyitva van, a lefogott hangok oda mennek
+            if (!noise && window.ChordEdit && ChordEdit.feed(data)) return;
             if (!isMidiLearning && !noise && (status === 0xF0 || sysexBuf)) { var inDone = feedSysex(data); if (inDone) { trackGenosState(inDone); if (viewFilters.reg && !(isBankMsg(inDone) && inDone[7] === 2)) registerIncomingSysex(inDone); } return; }
             if (!isMidiLearning || noise) return;
             var lb = document.getElementById(midiLearnTarget === 'cube' ? 'cubeLearnBtn' : 'songLearnBtn');
@@ -4829,6 +4832,266 @@ function bandaSearch(list, q, max) {
     })();
     </script>
     <!-- ==================== WIFI MIDI VÉGE ==================== -->
+<!-- ==================== AKKORDSZERKESZTŐ (lefogott akkord a Genosról) ==================== -->
+<style>
+  #ceBox { position: fixed; inset: 0; z-index: 3000; display: none; flex-direction: column; background: #ffe98a; color: #121216; }
+  #ceBar { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; background: #121216; align-items: center; color: #fff; }
+  #ceBar button, #ceBar select { padding: 9px 12px; border-radius: 6px; border: 1px solid #4e4e64; background: #2a2a32; color: #fff; font-weight: bold; font-size: .9rem; }
+  #ceBar .ok { background: #2e7d32; } #ceBar .no { background: #8b1e1e; }
+  #ceState { padding: 6px 10px; font-weight: bold; background: #fff3bf; border-bottom: 2px solid #121216; }
+  #ceText { flex: 1; overflow: auto; padding: 10px 10px 45vh; font-family: monospace; font-weight: bold; font-size: 1.35rem; line-height: 1.35; }
+  .ce-line { white-space: pre; width: max-content; min-width: 100%; }
+  .ce-chords { color: #d32f2f; font-weight: 900; height: 1.35em; }
+  .ce-ch { display: inline-block; width: 1ch; }
+  .ce-ch.cur { background: #121216; color: #ffe98a; }
+  .ce-raw { white-space: pre; opacity: .65; }
+  .ce-gap { height: 1.4em; border-bottom: 2px dashed rgba(0,0,0,.35); margin-bottom: .5em; }
+</style>
+<div id="ceBox">
+  <div id="ceBar">
+    <button class="ok" onclick="ChordEdit.save()">💾 Mentés</button>
+    <button class="no" onclick="ChordEdit.close()">✖ Mégse</button>
+    <button onclick="ChordEdit.undo()">↶ Vissza</button>
+    <button onclick="ChordEdit.del()">⌫ Akkord törlése</button>
+    <button onclick="ChordEdit.copy()">⧉ Versszak másolása</button>
+    <select id="ceSplit" title="Csak az ez alatti billentyűk számítanak"></select>
+    <select id="ceCh" title="MIDI csatorna"></select>
+    <select id="ceH"><option value="B">B jelölés</option><option value="H">H jelölés</option></select>
+  </div>
+  <div id="ceState"></div>
+  <div id="ceText"></div>
+</div>
+<script>
+var ChordEdit = (function () {
+    'use strict';
+    function $(id) { return document.getElementById(id); }
+    var rows = [], cur = null, history = [], open = false, song = null, dirty = false;
+    var held = {}, gesture = {}, timer = null, written = false;
+
+    // ---- akkordfelismerés ----
+    var TYPES = [['', [0,4,7]], ['m', [0,3,7]], ['7', [0,4,7,10]], ['m7', [0,3,7,10]], ['maj7', [0,4,7,11]],
+        ['dim', [0,3,6]], ['sus4', [0,5,7]], ['sus2', [0,2,7]], ['aug', [0,4,8]], ['6', [0,4,7,9]], ['m6', [0,3,7,9]],
+        ['m7b5', [0,3,6,10]], ['dim7', [0,3,6,9]], ['add9', [0,2,4,7]], ['9', [0,2,4,7,10]], ['7', [0,4,10]], ['5', [0,7]]];
+    var NAMES = ['C','C#','D','Eb','E','F','F#','G','Ab','A','Bb','B'];
+    function noteName(pc) { var n = NAMES[pc]; if ($('ceH').value === 'H') { if (n === 'B') return 'H'; if (n === 'Bb') return 'B'; } return n; }
+    function detect(notes) {
+        if (!notes.length) return null;
+        var bass = Math.min.apply(null, notes) % 12, set = {};
+        notes.forEach(function (n) { set[n % 12] = 1; });
+        var pcs = Object.keys(set).map(Number);
+        if (pcs.length < 2) return null;
+        var best = null;
+        pcs.forEach(function (root) {
+            var iv = pcs.map(function (p) { return (p - root + 12) % 12; }).sort(function (a, b) { return a - b; }).join();
+            for (var i = 0; i < TYPES.length; i++) {
+                if (TYPES[i][1].join() !== iv) continue;
+                var score = (root === bass ? 0 : 100) + i;
+                if (!best || score < best.score) best = { score: score, root: root, q: TYPES[i][0] };
+                break;
+            }
+        });
+        if (!best) return null;
+        return noteName(best.root) + best.q + (best.root !== bass ? '/' + noteName(bass) : '');
+    }
+
+    // ---- MIDI ----
+    function feed(data) {
+        if (!open) return false;
+        var st = data[0] & 0xF0, ch = (data[0] & 0x0F) + 1;
+        if (st !== 0x90 && st !== 0x80) return false;
+        var want = +$('ceCh').value, split = +$('ceSplit').value, note = data[1];
+        if ((want && ch !== want) || (split && note >= split) || (!want && ch === 10)) return true;
+        var key = ch + ':' + note;
+        if (st === 0x90 && data[2] > 0) {
+            if (!Object.keys(held).length) { gesture = {}; written = false; }
+            held[key] = 1; gesture[note] = 1;
+            clearTimeout(timer); timer = setTimeout(commit, 450);
+        } else {
+            delete held[key];
+            if (!Object.keys(held).length && !written) { clearTimeout(timer); commit(); }
+        }
+        return true;
+    }
+    function commit() {
+        if (written || !open) return;
+        var notes = Object.keys(gesture).map(Number), name = detect(notes);
+        if (!name) { if (notes.length > 1) status('Nem ismerem fel – fogd le újra a teljes akkordot.'); return; }
+        written = true; put(name);
+    }
+
+    // ---- szöveg <-> sorok ----
+    function onlyChords(line) {
+        var s = chordLineSegments(line);
+        return s && s.every(function (g) { return g.c ? !g.c.pre && !g.c.post : /^\s+$/.test(g.t); }) ? s : null;
+    }
+    function positions(segs) { var p = 0, out = []; segs.forEach(function (g) { if (g.c) { out.push({ pos: p, ch: g.c.core }); p += g.c.core.length; } else p += g.t.length; }); return out; }
+    function parse(text) {
+        var lines = String(text || '').replace(/\r/g, '').replace(/\t/g, '    ').replace(/\u00a0/g, ' ').split('\n'), out = [];
+        for (var i = 0; i < lines.length; i++) {
+            var l = lines[i], segs = onlyChords(l);
+            if (segs) {
+                var nx = lines[i + 1];
+                if (nx !== undefined && nx.trim() && !chordLineSegments(nx) && !/[\[<][A-H]/.test(nx)) { out.push({ text: nx, chords: positions(segs) }); i++; }
+                else out.push({ raw: l });
+            } else if (chordLineSegments(l)) out.push({ raw: l });
+            else if (!l.trim()) out.push({ blank: true });
+            else {
+                var chords = [], plain = '', last = 0;
+                l.replace(/\[([A-H][^\]\s]{0,8})\]|<([A-H][^<>\s]{0,8})>/g, function (all, a, b, at) {
+                    if (!chordTokenRegex.test(a || b)) return all;
+                    plain += l.slice(last, at); last = at + all.length; chords.push({ pos: plain.length, ch: a || b }); return all;
+                });
+                out.push({ text: plain + l.slice(last), chords: chords });
+            }
+        }
+        return out;
+    }
+    function chordLine(chords) {
+        var s = '';
+        chords.slice().sort(function (a, b) { return a.pos - b.pos; }).forEach(function (c) {
+            if (s.length < c.pos) s += new Array(c.pos - s.length + 1).join(' '); else if (s.length) s += ' ';
+            s += c.ch;
+        });
+        return s;
+    }
+    function build() {
+        var out = [];
+        rows.forEach(function (r) {
+            if (r.blank) out.push('');
+            else if (r.raw !== undefined) out.push(r.raw);
+            else { if (r.chords.length) out.push(chordLine(r.chords)); out.push(r.text); }
+        });
+        return out.join('\n');
+    }
+
+    // ---- kijelzés ----
+    function status(m) { $('ceState').textContent = m; }
+    function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+    function lineHtml(i) {
+        var r = rows[i];
+        if (r.blank) return '<div class="ce-gap"></div>';
+        if (r.raw !== undefined) return '<div class="ce-raw">' + esc(r.raw) + '</div>';
+        var cells = '';
+        for (var k = 0; k < r.text.length + 8; k++) {
+            var on = cur && cur.r === i && cur.c === k;
+            cells += '<span class="ce-ch' + (on ? ' cur' : '') + '" data-r="' + i + '" data-c="' + k + '">' + esc(r.text.charAt(k) || ' ') + '</span>';
+        }
+        return '<div class="ce-line" data-r="' + i + '"><div class="ce-chords">' + esc(chordLine(r.chords)) + '</div><div>' + cells + '</div></div>';
+    }
+    function render() {
+        var box = $('ceText'), top = box.scrollTop, left = box.scrollLeft;
+        box.innerHTML = rows.map(function (r, i) { return lineHtml(i); }).join('');
+        box.scrollTop = top; box.scrollLeft = left;
+    }
+    function follow() {
+        var el = $('ceText').querySelector('.ce-ch.cur');
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }
+    function textRow(from) { for (var i = from; i < rows.length; i++) if (rows[i].text !== undefined) return i; return -1; }
+    function advance() {
+        var t = rows[cur.r].text, m = /\s+\S/.exec(t.slice(cur.c));
+        if (m) { cur.c += m.index + m[0].length - 1; return; }
+        var n = textRow(cur.r + 1); if (n >= 0) cur = { r: n, c: 0 };
+    }
+
+    // ---- műveletek ----
+    function snapshot() { history.push(JSON.stringify({ rows: rows, cur: cur })); if (history.length > 100) history.shift(); dirty = true; }
+    function put(ch) {
+        if (!cur) return;
+        snapshot();
+        var list = rows[cur.r].chords.filter(function (c) { return c.pos !== cur.c; });
+        list.push({ pos: cur.c, ch: ch }); rows[cur.r].chords = list;
+        status('✓ ' + ch);
+        advance(); render(); follow();
+    }
+    function del() {
+        if (!cur) return;
+        var list = rows[cur.r].chords, hit = -1;
+        list.forEach(function (c, i) { if (cur.c >= c.pos && cur.c < c.pos + c.ch.length) hit = i; });
+        if (hit < 0) { status('Itt nincs akkord. Koppints az akkord alatti betűre.'); return; }
+        snapshot(); list.splice(hit, 1); render();
+    }
+    function undo() {
+        if (!history.length) return;
+        var s = JSON.parse(history.pop()); rows = s.rows; cur = s.cur; render(); follow();
+    }
+    function stanzas() {
+        var all = [[]];
+        rows.forEach(function (r, i) {
+            if (r.blank) { if (all[all.length - 1].length) all.push([]); }
+            else if (r.text !== undefined) all[all.length - 1].push(i);
+        });
+        return all.filter(function (s) { return s.length; });
+    }
+    // A kurzor versszakának akkordjai a többi, azonos sorszámú, még üres versszakra
+    function copy() {
+        if (!cur) return;
+        var all = stanzas(), src = all.filter(function (s) { return s.indexOf(cur.r) >= 0; })[0];
+        // ha a kurzor már továbbugrott egy üres versszakba, az előtte lévő akkordos a minta
+        var has = function (s) { return s.some(function (i) { return rows[i].chords.length; }); };
+        if (!src || !has(src)) src = all.filter(function (s) { return s[0] < cur.r && has(s); }).pop();
+        if (!src) { status('Előbb írj akkordokat egy versszakba, és koppints bele.'); return; }
+        var targets = all.filter(function (s) { return s !== src && !has(s) && s.length === src.length; });
+        if (!targets.length) { status('Nincs üres, ' + src.length + ' soros versszak.'); return; }
+        snapshot();
+        targets.forEach(function (s) {
+            s.forEach(function (i, k) {
+                var from = rows[src[k]], to = rows[i];
+                to.chords = from.chords.map(function (c) {
+                    var p = c.pos;
+                    if (Math.abs(from.text.length - to.text.length) > 3 && from.text.length) {
+                        p = Math.round(p * to.text.length / from.text.length);
+                        for (var d = 0; d <= 3; d++) {
+                            if (p - d >= 0 && (p - d === 0 || to.text.charAt(p - d - 1) === ' ')) { p -= d; break; }
+                            if (to.text.charAt(p + d - 1) === ' ') { p += d; break; }
+                        }
+                    }
+                    return { pos: p, ch: c.ch };
+                });
+            });
+        });
+        status('Átmásolva ' + targets.length + ' versszakra. Ellenőrizd a helyüket.'); render();
+    }
+
+    function openFor() {
+        song = songbookSongs[currentSelectedSongIndex]; if (!song) { showToast('Nincs kiválasztott dal.'); return; }
+        rows = parse(transposeLyricsPlain(song.lyrics || '', globalTransposeOffset));
+        var first = textRow(0); if (first < 0) { showToast('Ennek a dalnak nincs szövege.'); return; }
+        cur = { r: first, c: 0 }; history = []; held = {}; gesture = {}; dirty = false; open = true;
+        $('ceBox').style.display = 'flex';
+        status(midiInputCount > 0 || (window.Capacitor) ? 'Koppints a szótagra, majd fogd le az akkordot a Genoson.' : 'Nincs MIDI bemenet – csatlakoztasd a Genost.');
+        render(); $('ceText').scrollTop = 0;
+    }
+    function hide() { open = false; clearTimeout(timer); $('ceBox').style.display = 'none'; }
+    function close() { if (!dirty || confirm('Elveted a módosításokat?')) hide(); }
+    function save() {
+        if (dirty) {
+            song.lyrics = build(); globalTransposeOffset = 0; $('transposeDisplayVal').innerText = '0';
+            localStorage.setItem('genosSongbookSongs', JSON.stringify(songbookSongs));
+            renderSongBody(); showToast('Akkordok elmentve.');
+        }
+        hide();
+    }
+
+    // ---- beállítások ----
+    var sp = $('ceSplit'); sp.add(new Option('Minden billentyű', 0));
+    // Yamaha jelölés: a középső C = C3 (MIDI 60)
+    [48, 52, 54, 55, 57, 59, 60, 64, 65, 67, 72].forEach(function (n) { sp.add(new Option('Csak ' + NAMES[n % 12] + (Math.floor(n / 12) - 2) + ' alatt', n)); });
+    var cs = $('ceCh'); cs.add(new Option('Minden csatorna', 0));
+    for (var i = 1; i <= 16; i++) cs.add(new Option('Csatorna ' + i, i));
+    ['ceSplit', 'ceCh', 'ceH'].forEach(function (id) {
+        try { var v = localStorage.getItem(id); if (v !== null) $(id).value = v; } catch (e) {}
+        $(id).addEventListener('change', function () { try { localStorage.setItem(id, this.value); } catch (e) {} });
+    });
+    $('ceText').addEventListener('click', function (e) {
+        var t = e.target;
+        if (!t.classList.contains('ce-ch')) return;
+        cur = { r: +t.getAttribute('data-r'), c: +t.getAttribute('data-c') }; render();
+    });
+
+    return { open: openFor, close: close, save: save, undo: undo, del: del, copy: copy, feed: feed, detect: detect };
+})();
+</script>
 </body>
 </html>
 <!-- ==================== EMBERI JELZÉS: ITT VAN A LEZÁRT 9/C. RÉSZ (KÓD VÉGE) ==================== -->
