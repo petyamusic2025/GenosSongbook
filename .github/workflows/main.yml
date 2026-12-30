@@ -46,6 +46,8 @@ jobs:
           open(p,'w',encoding='utf-8').write(s)
           PY
       - run: npx cap sync android
+      - name: Fix aláírókulcs és app-ikon
+        run: sh icon.sh
       - name: APK bauen
         working-directory: android
         run: chmod +x gradlew && ./gradlew assembleDebug
